@@ -2,6 +2,7 @@
 # Detached root supervisor (KernelSU/APatch/Magisk); no WakeLocks or SELinux changes.
 SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)"
 MODDIR="$(CDPATH= cd -P -- "$SCRIPT_DIR/.." && pwd)"
+cd / || exit 1
 DATA=/data/adb/eventguard_v03
 PIDFILE="$DATA/supervisor.pid"
 DAEMONFILE="$DATA/daemon.pid"
@@ -107,6 +108,11 @@ while :; do
     exit 0
   fi
   [ -e "$DATA/paused" ] && { /system/bin/sleep 5; continue; }
+  while [ "$(/system/bin/getprop sys.boot_completed)" != 1 ]; do
+    [ -e "$MODDIR/remove" ] && { log MODULE_REMOVING; exit 0; }
+    [ "$IGNORE_DISABLE" -ne 1 ] && [ -e "$MODDIR/disable" ] && { log MODULE_DISABLED; exit 0; }
+    /system/bin/sleep 3
+  done
   if [ ! -s "$MODDIR/guard.jar" ] || [ ! -s "$DATA/packages.txt" ] || [ ! -s "$DATA/settings.properties" ]; then
     log 'ERROR missing core or configuration; retry in 60s'
     /system/bin/sleep 60
@@ -147,7 +153,9 @@ while :; do
     [ -e "$DATA/paused" ] && { /system/bin/kill -TERM "$CHILD" 2>/dev/null; break; }
     [ -e "$MODDIR/remove" ] && { /system/bin/kill -TERM "$CHILD" 2>/dev/null; break; }
     [ "$IGNORE_DISABLE" -ne 1 ] && [ -e "$MODDIR/disable" ] && { /system/bin/kill -TERM "$CHILD" 2>/dev/null; break; }
-    /system/bin/sleep 120 &
+    WAIT_SEC=120
+    [ ! -r "$DATA/heartbeat" ] && WAIT_SEC=10
+    /system/bin/sleep "$WAIT_SEC" &
     TIMER=$!
     wait "$TIMER" 2>/dev/null
     TIMER=''
