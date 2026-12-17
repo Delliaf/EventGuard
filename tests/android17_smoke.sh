@@ -58,7 +58,9 @@ adb shell "$EG probe '$RUN/packages.txt' '$RUN/settings.properties'" > "$TMP/pro
 cat "$TMP/probe"
 grep -q 'PROBE_COMPLETE read_only=true checked=1 failed=0' "$TMP/probe"
 permissions() {
-  adb shell dumpsys package "$PKG" | tr -d '\r' | grep -E 'android.permission.ACCESS_(COARSE|FINE)_LOCATION: granted='
+  # Compare the granted state, not Android's independent bookkeeping flags.
+  adb shell dumpsys package "$PKG" | tr -d '\r' |
+    sed -nE 's/^[[:space:]]*(android\.permission\.ACCESS_(COARSE|FINE)_LOCATION: granted=(true|false)).*$/\1/p' | sort
 }
 permissions > "$TMP/before"
 [ "$(grep -c 'granted=true' "$TMP/before")" -eq 2 ]
@@ -84,10 +86,12 @@ is_ignored FINE_LOCATION
 adb shell cmd appops set --user 0 --uid "$PKG" FINE_LOCATION allow
 wait_log 'RESTORED org.eventguard.smoketest .*trigger=callback_'
 is_ignored FINE_LOCATION
+permissions > "$TMP/after-appops"
+diff -u "$TMP/before" "$TMP/after-appops"
 # Exercise PM enabled-state persistence independently of OEM freeze methods.
 adb shell pm disable-user --user 0 "$PKG"
 wait_log 'PACKAGE_RECHECK '
 adb shell pm enable --user 0 "$PKG"
 permissions > "$TMP/after"
-cmp "$TMP/before" "$TMP/after"
+diff -u "$TMP/before" "$TMP/after"
 echo ANDROID17_SMOKE_OK
