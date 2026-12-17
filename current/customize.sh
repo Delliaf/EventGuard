@@ -22,8 +22,20 @@ fi
 
 [ -x /system/bin/app_process64 ] || abort '! /system/bin/app_process64 is missing.'
 [ -x /system/bin/cmd ] || abort '! /system/bin/cmd is missing.'
-SELINUX_STATE="$(/system/bin/getenforce 2>/dev/null)"
-[ "$SELINUX_STATE" = Enforcing ] || abort '! SELinux must be Enforcing; this module never alters SELinux.'
+SELINUX_STATE="$(/system/bin/getenforce 2>/dev/null || getenforce 2>/dev/null || true)"
+SELINUX_STATE="$(printf '%s' "$SELINUX_STATE" | /system/bin/tr -d '\r\n ')"
+if [ -z "$SELINUX_STATE" ] && [ -r /sys/fs/selinux/enforce ]; then
+  case "$(/system/bin/cat /sys/fs/selinux/enforce 2>/dev/null)" in
+    1) SELINUX_STATE=Enforcing;;
+    0) SELINUX_STATE=Permissive;;
+  esac
+fi
+if [ "$SELINUX_STATE" = Enforcing ]; then
+  ui_print '- SELinux: Enforcing'
+else
+  ui_print "! WARNING: SELinux state is '${SELINUX_STATE:-unknown}' (expected Enforcing)."
+  ui_print '! Module never alters SELinux; continuing installation.'
+fi
 [ -s "$MODPATH/guard.jar" ] || abort '! Bundled guard.jar is missing.'
 
 if [ -s "$MODPATH/guard.jar.sha256" ] && [ -x /system/bin/sha256sum ]; then
