@@ -190,13 +190,29 @@ jobs:
           export PATH="$(dirname "$SDKTOOLS"):$PATH"
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses > "$RUNNER_TEMP/android-licenses.log" || test "${PIPESTATUS[1]}" -eq 0
           sdkmanager --sdk_root="$ANDROID_HOME" --install emulator platform-tools "build-tools;35.0.0" "platforms;android-35" "system-images;android-37.0;google_apis;x86_64"
-          avdmanager create avd --force --name eventguard-api37 --package "system-images;android-37.0;google_apis;x86_64" <<< no
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_SDK_HOME="$RUNNER_TEMP"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --force --name eventguard-api37 --path "$ANDROID_AVD_HOME/eventguard-api37.avd" --package "system-images;android-37.0;google_apis;x86_64" <<< no
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          if ! emulator -list-avds | grep -Fxq eventguard-api37; then
+            echo "AVD not visible to emulator. Definitions:"
+            find "$RUNNER_TEMP" "$HOME/.android" -name '*eventguard-api37*' -print 2>/dev/null || true
+            exit 1
+          fi
           emulator -avd eventguard-api37 -port 5554 -accel on -memory 4096 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader > emulator.log 2>&1 &
           EMULATOR_PID=$!
           trap 'adb emu kill || kill "$EMULATOR_PID" || true; tail -n 150 emulator.log' EXIT
           export ANDROID_SERIAL=emulator-5554
-          timeout 300 bash -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          READY=0
+          for _ in {1..120}; do
+            kill -0 "$EMULATOR_PID" || exit 1
+            if [ "$(timeout 3 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then READY=1; break; fi
+            sleep 2
+          done
+          [ "$READY" = 1 ] || { echo 'Android boot timed out'; exit 1; }
           sh tests/android17_smoke.sh module/guard.jar
 
   release:
