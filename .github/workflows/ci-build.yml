@@ -179,8 +179,17 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          sdkmanager --install emulator platform-tools "build-tools;35.0.0" "platforms;android-35" "system-images;android-37.0;google_apis;x86_64"
-          echo no | avdmanager create avd --force --name eventguard-api37 --package "system-images;android-37.0;google_apis;x86_64"
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKTOOLS=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$SDKTOOLS" ]; then
+            curl --fail --retry 3 -LsS https://dl.google.com/android/repository/commandlinetools-linux_13114758_latest.zip -o "$RUNNER_TEMP/android-cli.zip"
+            unzip -q "$RUNNER_TEMP/android-cli.zip" -d "$RUNNER_TEMP/android-cli"
+            SDKTOOLS="$RUNNER_TEMP/android-cli/cmdline-tools/bin/sdkmanager"
+          fi
+          export PATH="$(dirname "$SDKTOOLS"):$PATH"
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses > "$RUNNER_TEMP/android-licenses.log" || test "${PIPESTATUS[1]}" -eq 0
+          sdkmanager --sdk_root="$ANDROID_HOME" --install emulator platform-tools "build-tools;35.0.0" "platforms;android-35" "system-images;android-37.0;google_apis;x86_64"
+          avdmanager create avd --force --name eventguard-api37 --package "system-images;android-37.0;google_apis;x86_64" <<< no
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           emulator -avd eventguard-api37 -port 5554 -accel on -memory 4096 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader > emulator.log 2>&1 &
           EMULATOR_PID=$!
