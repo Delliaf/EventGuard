@@ -25,7 +25,7 @@
 
 ## Проверка и ручной запуск на Android 17 + KernelSU
 
-1. Скачайте готовый ZIP-модуль из **Actions (Artifacts)** или **Releases** и установите в KernelSU Manager (либо соберите локально в Termux: `pkg install openjdk-17 d8 zip && sh build/build_in_termux.sh`).
+1. Скачайте готовый ZIP-модуль из **Actions (Artifacts)** или **Releases** и установите в KernelSU Manager (либо соберите ядро локально в Termux: `pkg install openjdk-17 d8 zip && sh build/build_in_termux.sh`; скрипт выдаёт `guard.jar`, а не установочный ZIP).
 2. Сначала запустите read-only диагностику:
    ```sh
    su -c 'sh /путь/к/build/probe_root.sh'

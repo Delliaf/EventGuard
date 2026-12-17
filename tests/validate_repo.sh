@@ -27,6 +27,7 @@ for F in \
   tests/validate_java_cli.sh \
   tests/validate_log_readiness.sh \
   tests/validate_supervisor.sh \
+  tests/validate_action.sh \
   tests/android17_smoke.sh \
   tests/package_module.py \
   current/module.prop \
@@ -192,4 +193,5 @@ if [ "$FAIL" -ne 0 ]; then
 fi
 sh tests/validate_log_readiness.sh
 sh tests/validate_supervisor.sh
+sh tests/validate_action.sh
 echo 'REPO VALIDATION PASSED'

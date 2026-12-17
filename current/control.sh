@@ -295,26 +295,28 @@ apply_rules() {
   ERRORS=0
   while IFS= read -r PKG; do
     [ -z "$PKG" ] && continue
-    PATH_RESULT=$(/system/bin/pm path --user "$AUSER" "$PKG" </dev/null 2>&1)
+    PKG_LIST=$(/system/bin/cmd package list packages -U --user "$AUSER" "$PKG" </dev/null 2>&1)
     RC=$?
-    if [ "$RC" -ne 0 ]; then
-      PKG_LIST=$(/system/bin/cmd package list packages --user "$AUSER" "$PKG" </dev/null 2>&1)
-      LIST_RC=$?
-      if [ "$LIST_RC" -ne 0 ]; then
-        echo "ERROR: cannot check installation of $PKG: ${PATH_RESULT:-$PKG_LIST}"
-        ERRORS=$((ERRORS + 1))
-        continue
-      fi
-      if ! printf '%s\n' "$PKG_LIST" | /system/bin/grep -Fxq "package:$PKG"; then
-        echo "SKIP: $PKG is not installed for Android user $AUSER"
-        SKIPPED=$((SKIPPED + 1))
-        continue
-      fi
-    else
-      case "$PATH_RESULT" in
-        *'package:'*) :;;
-        *) echo "SKIP: $PKG is not installed for Android user $AUSER"; SKIPPED=$((SKIPPED + 1)); continue;;
-      esac
+    if [ "$RC" -ne 0 ] || printf '%s\n' "$PKG_LIST" | /system/bin/grep -Eqv '^package:|^$'; then
+      echo "ERROR: cannot check installation of $PKG: $PKG_LIST"
+      ERRORS=$((ERRORS + 1))
+      continue
+    fi
+    TARGET=$(printf '%s\n' "$PKG_LIST" | /system/bin/awk -v p="package:$PKG" '$1 == p {print $0}')
+    if [ -z "$TARGET" ]; then
+      echo "SKIP: $PKG is not installed for Android user $AUSER"
+      SKIPPED=$((SKIPPED + 1))
+      continue
+    fi
+    UID_VALUE=$(printf '%s\n' "$TARGET" | /system/bin/awk '{for (i=2; i<=NF; i++) if ($i ~ /^uid:[0-9]+$/) {sub(/^uid:/,"",$i); print $i}}')
+    case "$UID_VALUE" in
+      ''|*[!0-9]*) UID_VALUE=0;;
+    esac
+    if ! { [ "$UID_VALUE" -ge "$((AUSER * 100000 + 10000))" ] &&
+           [ "$UID_VALUE" -lt "$(((AUSER + 1) * 100000))" ]; }; then
+      echo "ERROR: unexpected app UID for $PKG in user $AUSER; not changing AppOps."
+      ERRORS=$((ERRORS + 1))
+      continue
     fi
     PKG_OK=1
     for OP in FINE_LOCATION COARSE_LOCATION; do
