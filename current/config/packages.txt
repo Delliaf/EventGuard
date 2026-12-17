@@ -1,0 +1,8 @@
+# One Android package name per line. No pm grants or revokes are performed.
+# Changes require: su -c 'sh /data/adb/modules/eventguard_v03/control.sh restart'
+by.alfabank.app.insnc3
+by.bgpb.mbanking
+by.mtbank.Moby
+com.alseda.vtbbank
+by.bgpb.dailyfin
+com.alseda.solutionbank

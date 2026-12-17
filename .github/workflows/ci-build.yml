@@ -1,0 +1,190 @@
+name: CI Tests and Module Build
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate repo, LF endings, configs, and shell syntax
+        run: sh tests/validate_repo.sh
+
+      - name: Run ShellCheck (errors fail, style warnings reported)
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          fi
+          echo '--- Hard check (severity=error) ---'
+          shellcheck -s sh -S error -e SC2148 \
+            current/customize.sh \
+            current/service.sh \
+            current/action.sh \
+            current/control.sh \
+            current/uninstall.sh \
+            current/bin/supervisor.sh \
+            current/bin/logsink.sh \
+            build/build_in_termux.sh \
+            build/probe_root.sh \
+            tests/validate_repo.sh \
+            tests/validate_java_cli.sh
+          echo '--- Advisory check (severity=warning) ---'
+          shellcheck -s sh -S warning -e SC2012,SC2018,SC2019,SC2086,SC2148,SC2154 \
+            current/customize.sh \
+            current/service.sh \
+            current/action.sh \
+            current/control.sh \
+            current/uninstall.sh \
+            current/bin/supervisor.sh \
+            current/bin/logsink.sh \
+            build/build_in_termux.sh \
+            build/probe_root.sh \
+            tests/validate_repo.sh \
+            tests/validate_java_cli.sh || true
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compile EventGuard.java (Java 8 bytecode)
+        run: |
+          mkdir -p dist/classes
+          javac --release 8 -Xlint:deprecation -Xlint:unchecked -d dist/classes current/source/EventGuard.java
+
+      - name: Run EventGuard selftest & JVM CLI tests
+        run: sh tests/validate_java_cli.sh dist/classes
+
+      - name: Verify packager script syntax
+        run: python3 -m py_compile tests/package_module.py
+
+  build:
+    name: Build DEX & Module ZIP
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compile Java classes
+        run: |
+          mkdir -p dist/classes
+          javac --release 8 -d dist/classes current/source/EventGuard.java
+          jar cf dist/EventGuard_JavaClasses.jar -C dist/classes .
+
+      - name: Locate Android d8 and build DEX
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          D8_BIN=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
+            BT_DIR=$(ls -d "$SDK_ROOT/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$BT_DIR" ] && [ -x "$BT_DIR/d8" ]; then
+              D8_BIN="$BT_DIR/d8"
+            fi
+          fi
+          if [ -z "$D8_BIN" ]; then
+            echo 'd8 not found in preinstalled SDK; installing build-tools;35.0.0...'
+            SDKMGR=$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$SDKMGR" ] || { echo 'ERROR: sdkmanager not found' >&2; exit 1; }
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "build-tools;35.0.0" "platforms;android-35"
+            D8_BIN="$SDK_ROOT/build-tools/35.0.0/d8"
+          fi
+          echo "Using d8: $D8_BIN"
+          D8_VER=$("$D8_BIN" --version 2>&1 | head -n 1 | tr -d '\r' || echo 'unknown')
+          echo "D8_VER=$D8_VER" >> "$GITHUB_ENV"
+
+          ANDROID_JAR=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/platforms" ]; then
+            ANDROID_JAR=$(ls "$SDK_ROOT"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          mkdir -p dist/dex
+          if [ -n "$ANDROID_JAR" ]; then
+            echo "Using --lib $ANDROID_JAR"
+            "$D8_BIN" --release --min-api 26 --lib "$ANDROID_JAR" --output dist/dex dist/EventGuard_JavaClasses.jar
+          else
+            "$D8_BIN" --release --min-api 26 --output dist/dex dist/EventGuard_JavaClasses.jar
+          fi
+          ls -la dist/dex
+
+      - name: Package guard.jar and installable module ZIP
+        run: |
+          python3 tests/package_module.py \
+            --dex-dir dist/dex \
+            --current-dir current \
+            --dist-dir dist \
+            --d8-version "${D8_VER:-unknown}" \
+            --commit "${GITHUB_SHA}"
+
+      - name: Inspect built module ZIP
+        run: |
+          ZIP_FILE=$(ls dist/EventGuard-v*.zip | head -n 1)
+          echo "=== $ZIP_FILE ==="
+          unzip -t "$ZIP_FILE"
+          unzip -l "$ZIP_FILE"
+          echo '=== BUILD_INFO.txt ==='
+          cat dist/BUILD_INFO.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eventguard-module-build
+          retention-days: 30
+          path: |
+            dist/EventGuard-v*.zip
+            dist/guard.jar
+            dist/guard.jar.sha256
+            dist/BUILD_INFO.txt
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: eventguard-module-build
+          path: release_assets
+
+      - name: Create or update Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber
+          else
+            {
+              echo "Автоматическая сборка EventGuard для тега \`$TAG\`."
+              echo ""
+              echo '```text'
+              cat release_assets/BUILD_INFO.txt
+              echo '```'
+              echo ""
+              echo "Перед включением защиты на Android 17 / ColorOS 17 прогоните \`build/probe_root.sh\` (только чтение)."
+            } > notes.md
+            gh release create "$TAG" release_assets/* --title "EventGuard $TAG" --notes-file notes.md
+          fi
