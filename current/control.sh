@@ -57,8 +57,9 @@ get_android_user() {
 }
 
 our_proc() {
-  [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] || return 1
-  /system/bin/tr '\000' ' ' < "/proc/$1/cmdline" | /system/bin/grep -Fq "$2"
+  case "$1" in ''|*[!0-9]*) return 1;; esac
+  [ -r "/proc/$1/cmdline" ] || return 1
+  /system/bin/tr '\000' '\n' < "/proc/$1/cmdline" | /system/bin/grep -Fxq -- "$2"
 }
 
 sup_pid() {
@@ -80,9 +81,9 @@ launch_supervisor() {
   else
     /system/bin/rm -f "$DATA/manual_run"
   fi
-  /system/bin/rm -f "$DATA/heartbeat" "$DATA/heartbeat.tmp"
   SETSID_BIN="$(find_setsid)"
   (
+    exec 9>&-
     unset LD_PRELOAD LD_LIBRARY_PATH CLASSPATH
     export ANDROID_ROOT=/system ANDROID_DATA=/data PATH="$PATH"
     if [ -n "$SETSID_BIN" ]; then
@@ -94,7 +95,7 @@ launch_supervisor() {
 }
 
 status() {
-  echo '=== EventGuard v0.4.0-a17 ==='
+  echo '=== EventGuard v0.4.0-a17.1 ==='
   echo "Android: $(/system/bin/getprop ro.build.version.release 2>/dev/null) (SDK $(/system/bin/getprop ro.build.version.sdk 2>/dev/null))"
   echo "Root manager: $(detect_root_mgr)"
   echo "SELinux: $(/system/bin/getenforce 2>/dev/null)"
@@ -106,6 +107,10 @@ status() {
   S=$(sup_pid); D=$(daemon_pid)
   echo "Supervisor PID: ${S:-not running}"
   echo "EventGuard PID: ${D:-not running}"
+  if [ -n "$D" ]; then
+    if [ -f "$DATA/ready" ]; then echo 'Last full check: OK'
+    else echo 'Last full check: pending or failed'; fi
+  fi
   PCNT=0
   if [ -r "$DATA/packages.txt" ]; then
     PCNT=$(/system/bin/tr -d '\r' < "$DATA/packages.txt" \
@@ -125,12 +130,12 @@ status() {
   fi
   echo "Settings: $DATA/packages.txt; $DATA/settings.properties; $DATA/logging.conf"
   echo "Logs: $DATA/events.log (and .1), supervisor.log (and .1)"
-  echo 'NOTICE: stopping protection does NOT revoke previously granted permissions.'
+  echo 'NOTICE: stopping does not reset AppOps or change runtime permissions.'
 }
 
 stop() {
   /system/bin/mkdir -p "$DATA"
-  /system/bin/touch "$DATA/paused"
+  /system/bin/touch "$DATA/paused" || return 1
   /system/bin/rm -f "$DATA/manual_run"
   S=$(sup_pid)
   D=$(daemon_pid)
@@ -163,7 +168,7 @@ start() {
   fi
   [ ! -e "$MODDIR/remove" ] || { echo 'Module marked for removal'; return 1; }
   /system/bin/mkdir -p "$DATA"
-  /system/bin/rm -f "$DATA/paused"
+  /system/bin/rm -f "$DATA/paused" || return 1
   S=$(sup_pid)
   if [ -z "$S" ]; then
     launch_supervisor "$FORCE"
@@ -197,6 +202,10 @@ apply_rules() {
   fi
   /system/bin/mkdir -p "$DATA" || return 1
   ACTION_LOCK="$DATA/action.lock"
+  if [ "${COMMAND_LOCKED:-0}" = 1 ]; then
+    # Clean an old fallback lock left by a killed Action; flock serializes writers.
+    /system/bin/rmdir "$ACTION_LOCK" 2>/dev/null || :
+  fi
   if ! /system/bin/mkdir "$ACTION_LOCK" 2>/dev/null; then
     echo 'ERROR: another Action is running (or stale action.lock exists).'
     echo "Inspect and clear only if necessary: $ACTION_LOCK"
@@ -204,7 +213,8 @@ apply_rules() {
   fi
   SNAPSHOT=""
   NORMAL=""
-  trap '[ -n "$SNAPSHOT" ] && /system/bin/rm -f "$SNAPSHOT"; [ -n "$NORMAL" ] && /system/bin/rm -f "$NORMAL"; /system/bin/rmdir "$ACTION_LOCK" 2>/dev/null' 0
+  SETTINGS=""
+  trap '[ -n "$SNAPSHOT" ] && /system/bin/rm -f "$SNAPSHOT"; [ -n "$NORMAL" ] && /system/bin/rm -f "$NORMAL"; [ -n "$SETTINGS" ] && /system/bin/rm -f "$SETTINGS"; /system/bin/rmdir "$ACTION_LOCK" 2>/dev/null' 0
   trap 'exit 130' 2
   trap 'exit 143' 1 15
   umask 077
@@ -263,7 +273,22 @@ apply_rules() {
     return 1
   fi
 
-  AUSER=$(get_android_user)
+  SETTINGS="$DATA/action_settings.$$"
+  if ! /system/bin/cp "$DATA/settings.properties" "$SETTINGS"; then
+    echo 'ERROR: cannot snapshot settings.properties; no rules applied.'
+    return 1
+  fi
+  VALID_CONFIG=$(run_java_oneshot validate "$SNAPSHOT" "$SETTINGS" 2>&1) || {
+    printf '%s\n' "$VALID_CONFIG"
+    echo 'ERROR: invalid configuration; existing guard not changed.'
+    return 1
+  }
+  AUSER=$(printf '%s\n' "$VALID_CONFIG" | /system/bin/sed -n 's/^CONFIG_OK packages=[0-9][0-9]* user=\([0-9][0-9]*\)$/\1/p')
+  case "$AUSER" in ''|*[!0-9]*) echo 'ERROR: cannot verify Android user; no rules applied.'; return 1;; esac
+  if ! /system/bin/cmp -s "$SETTINGS" "$DATA/settings.properties"; then
+    echo 'ERROR: settings.properties changed during validation. Retry Action.'
+    return 1
+  fi
   echo "Validated $PKG_COUNT unique entries (Android user $AUSER). Applying UID-level FINE/COARSE ignore..."
   APPLIED=0
   SKIPPED=0
@@ -293,22 +318,14 @@ apply_rules() {
     fi
     PKG_OK=1
     for OP in FINE_LOCATION COARSE_LOCATION; do
-      if [ "$AUSER" -eq 0 ]; then
-        RESULT=$(/system/bin/cmd appops set --uid "$PKG" "$OP" ignore </dev/null 2>&1)
-      else
-        RESULT=$(/system/bin/cmd appops set --user "$AUSER" --uid "$PKG" "$OP" ignore </dev/null 2>&1)
-      fi
+      RESULT=$(/system/bin/cmd appops set --user "$AUSER" --uid "$PKG" "$OP" ignore </dev/null 2>&1)
       RC=$?
       if [ "$RC" -ne 0 ]; then
         echo "ERROR: set $PKG $OP failed (exit $RC): $RESULT"
         PKG_OK=0
         continue
       fi
-      if [ "$AUSER" -eq 0 ]; then
-        RESULT=$(/system/bin/cmd appops get --uid "$PKG" "$OP" </dev/null 2>&1)
-      else
-        RESULT=$(/system/bin/cmd appops get --user "$AUSER" --uid "$PKG" "$OP" </dev/null 2>&1)
-      fi
+      RESULT=$(/system/bin/cmd appops get --user "$AUSER" --uid "$PKG" "$OP" </dev/null 2>&1)
       RC=$?
       if [ "$RC" -ne 0 ] || ! printf '%s\n' "$RESULT" | /system/bin/grep -Eiq "^[[:space:]]*Uid[[:space:]]+mode:[[:space:]]*${OP}:[[:space:]]*ignore([[:space:];(]|$)"; then
         echo "ERROR: failed to verify $PKG $OP ignore (exit $RC)"
@@ -322,10 +339,16 @@ apply_rules() {
       ERRORS=$((ERRORS + 1))
     fi
   done < "$NORMAL"
-  /system/bin/rm -f "$SNAPSHOT" "$NORMAL"
-  SNAPSHOT=""
-  NORMAL=""
   echo "AppOps result: applied=$APPLIED skipped=$SKIPPED errors=$ERRORS"
+  if [ "$ERRORS" -ne 0 ]; then
+    echo 'ACTION INCOMPLETE: failed to verify AppOps; the existing watcher was not restarted.'
+    return 1
+  fi
+  if ! /system/bin/cmp -s "$SETTINGS" "$DATA/settings.properties" ||
+     ! /system/bin/cmp -s "$SNAPSHOT" "$DATA/packages.txt"; then
+    echo 'ACTION INCOMPLETE: settings changed during apply; retry before restarting the watcher.'
+    return 1
+  fi
   echo 'Restarting the event watcher to reload packages.txt...'
   RESTART_OK=1
   if ! restart "$FORCE"; then
@@ -334,8 +357,8 @@ apply_rules() {
   else
     I=0
     READY=0
-    while [ "$I" -lt 150 ]; do
-      if [ -n "$(daemon_pid)" ] && [ -s "$DATA/heartbeat" ]; then
+    while [ "$I" -lt 500 ]; do
+      if [ -n "$(daemon_pid)" ] && [ -f "$DATA/ready" ]; then
         READY=1
         break
       fi
@@ -345,10 +368,12 @@ apply_rules() {
     if [ "$READY" -eq 1 ]; then
       echo "Watcher READY, EventGuard PID=$(daemon_pid)"
     else
-      echo 'ERROR: watcher was not READY within 30 seconds. Check supervisor.log.'
+      echo 'ERROR: watcher was not READY within 100 seconds. Check supervisor.log.'
       RESTART_OK=0
     fi
   fi
+  /system/bin/rm -f "$SNAPSHOT" "$NORMAL" "$SETTINGS"
+  SETTINGS=""
   /system/bin/rmdir "$ACTION_LOCK" 2>/dev/null
   trap - 0 1 2 15
   if [ "$ERRORS" -ne 0 ] || [ "$RESTART_OK" -ne 1 ]; then
@@ -366,7 +391,9 @@ set_log_level() {
   printf 'log_level=%s\n' "$1" >> "$DATA/logging.conf.new"
   /system/bin/chmod 600 "$DATA/logging.conf.new"
   /system/bin/mv -f "$DATA/logging.conf.new" "$DATA/logging.conf" || return 1
-  echo "Logging level set to $1. Restarting EventGuard to apply."
+  echo "Logging level set to $1."
+  [ -n "$(sup_pid)" ] || return 0
+  echo 'Restarting active EventGuard to apply.'
   if [ -e "$DATA/manual_run" ]; then
     restart 1
   else
@@ -374,18 +401,37 @@ set_log_level() {
   fi
 }
 
-run_java_oneshot() {
+run_java_oneshot() (
   [ -s "$MODDIR/guard.jar" ] || { echo 'Missing guard.jar'; exit 1; }
-  R=/data/local/tmp/eventguard_v03_module
-  /system/bin/mkdir -p "$R"
-  /system/bin/cp "$MODDIR/guard.jar" "$R/probe.jar" || exit 1
-  /system/bin/chmod 444 "$R/probe.jar"
-  (
-    unset LD_PRELOAD LD_LIBRARY_PATH
-    export ANDROID_ROOT=/system ANDROID_DATA=/data CLASSPATH="$R/probe.jar"
-    exec /system/bin/app_process64 /system/bin local.appopsprobe.EventGuard "$@" </dev/null
-  )
-}
+  cd / || exit 1
+  umask 077
+  TMP_RUN=$(/system/bin/mktemp -d "$DATA/probe.XXXXXXXX") || exit 1
+  trap '/system/bin/rm -rf -- "$TMP_RUN"' 0
+  JAR="$TMP_RUN/guard.jar"
+  /system/bin/cp "$MODDIR/guard.jar" "$JAR" || exit 1
+  /system/bin/chmod 444 "$JAR" || exit 1
+  case "$1" in
+    probe)
+      # Properties treats ':', '=' and whitespace as separators. Java ignores
+      # the supplied log_path entirely in probe/validate mode.
+      set -- probe "$DATA/packages.txt" "$DATA/settings.properties";;
+  esac
+  unset LD_PRELOAD LD_LIBRARY_PATH
+  export ANDROID_ROOT=/system ANDROID_DATA=/data CLASSPATH="$JAR"
+  /system/bin/app_process64 /system/bin local.appopsprobe.EventGuard "$@" </dev/null
+)
+
+run_mutation() (
+  umask 077
+  /system/bin/mkdir -p "$DATA" || exit 1
+  # The kernel releases this lock even when a Manager kills an Action.
+  if [ -x /system/bin/flock ]; then
+    exec 9>"$DATA/control.lock" || exit 1
+    /system/bin/flock -n 9 || { echo 'ERROR: another EventGuard command is running.'; exit 1; }
+    COMMAND_LOCKED=1
+  fi
+  "$@"
+)
 
 CMD=${1:-status}
 FORCE_FLAG=0
@@ -395,11 +441,11 @@ case "${3:-}" in --ignore-disable) FORCE_FLAG=1;; esac
 case "$CMD" in
   status) status;;
   is-running) [ -n "$(daemon_pid)" ] && exit 0 || exit 1;;
-  stop|pause) stop;;
-  start|resume) start "$FORCE_FLAG";;
-  restart) restart "$FORCE_FLAG";;
-  apply|reapply|reload) apply_rules "$FORCE_FLAG";;
-  logging) set_log_level "$2";;
+  stop|pause) run_mutation stop;;
+  start|resume) run_mutation start "$FORCE_FLAG";;
+  restart) run_mutation restart "$FORCE_FLAG";;
+  apply|reapply|reload) run_mutation apply_rules "$FORCE_FLAG";;
+  logging) run_mutation set_log_level "$2";;
   logs)
     echo '=== EVENT LOG (latest) ==='
     /system/bin/tail -n 60 "$DATA/events.log" 2>/dev/null
@@ -409,10 +455,8 @@ case "$CMD" in
   selftest) run_java_oneshot --selftest;;
   dump-api) run_java_oneshot --dump-api;;
   probe)
-    /system/bin/tr -d '\r' < "$DATA/settings.properties" | /system/bin/grep -v '^[[:space:]]*log_path=' > "$DATA/probe.properties"
-    echo 'log_path=none' >> "$DATA/probe.properties"
     run_java_oneshot --dump-api
-    run_java_oneshot probe "$DATA/packages.txt" "$DATA/probe.properties"
+    run_java_oneshot probe
     ;;
   *) echo "Usage: sh $MODDIR/control.sh {status|is-running|start|stop|restart|apply|logging LEVEL|logs|probe|dump-api|selftest} [--ignore-disable]"; exit 2;;
 esac

@@ -38,6 +38,7 @@ run_case() {
 
 # 1. Built-in unit self-test
 run_case 0 'SELFTEST_OK' 'selftest' --selftest
+run_case 0 'PACKAGE_WATCH_TEST_OK' 'real filesystem package event' --test-package-watch
 
 # 2. --dump-api handles missing Android classes gracefully on standard JVM
 run_case 0 'WARN BUILD_VERSION' 'dump-api graceful on JVM' --dump-api
@@ -97,6 +98,7 @@ run_case 1 'android_user' 'reject android_user=100' probe "$TMPDIR_TEST/ok_pkg.t
 printf 'log_max_kb=8\n' > "$TMPDIR_TEST/bad_kb.properties"
 run_case 1 'log_max_kb' 'reject log_max_kb=8' probe "$TMPDIR_TEST/ok_pkg.txt" "$TMPDIR_TEST/bad_kb.properties"
 
+run_case 0 'CONFIG_OK packages=1 user=0' 'config-only validation without Binder' validate "$TMPDIR_TEST/ok_pkg.txt" "$TMPDIR_TEST/ok_settings.properties"
 # 7. Real repository configs pass validation and stop only at missing Android IBinder
 run_case 1 'android.os.IBinder' 'repo configs reach Binder connect()' probe current/config/packages.txt current/config/settings.properties
 

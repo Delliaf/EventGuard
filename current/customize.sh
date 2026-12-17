@@ -5,8 +5,8 @@ case "$API" in
   ''|*[!0-9]*) abort "! Cannot detect Android API level: $API";;
 esac
 [ "$API" -ge 34 ] || abort "! Minimum supported level is Android 14 (API 34), detected API $API."
-if [ "$API" -gt 34 ]; then
-  ui_print "! WARNING: Android API $API is newer than tested API 34."
+if [ "$API" -ge 35 ]; then
+  ui_print "! Verify this build on your Android API $API / root manager."
   ui_print "! Run 'su -c \"sh /data/adb/modules/eventguard_v03/control.sh probe\"' before relying on protection."
 fi
 

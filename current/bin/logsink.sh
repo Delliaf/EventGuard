@@ -33,8 +33,14 @@ if [ "$BYTES" -gt "$LIMIT" ]; then
 fi
 while IFS= read -r LINE || [ -n "$LINE" ]; do
   LINE=${LINE%"$CR"}
-  case "$LINE" in
-    *HEALTH_CHECK_OK*|*READY\ mode=*|*FALLBACK_COMPLETE*)
+  EVENT=${LINE#* }
+  EVENT=${EVENT#* }
+  case "$EVENT" in
+    'HEALTH_CHECK_OK '*|'READY mode='*) : > "$DATA/ready";;
+    'WARNING HEALTH_CHECK_FAILED '*|'WARNING INITIAL_PASS_FAILED '*|'WARNING TARGET_CHECK_FAILED '*|'FATAL '*) /system/bin/rm -f "$DATA/ready";;
+  esac
+  case "$EVENT" in
+    'HEALTH_CHECK_OK '*|'READY mode='*|'FALLBACK_COMPLETE '*|'WARNING INITIAL_PASS_FAILED '*)
       /system/bin/date +%s > "$DATA/heartbeat.tmp" 2>/dev/null && /system/bin/mv -f "$DATA/heartbeat.tmp" "$DATA/heartbeat" 2>/dev/null
       ;;
   esac

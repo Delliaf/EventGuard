@@ -25,6 +25,9 @@ for F in \
   build/probe_root.sh \
   tests/validate_repo.sh \
   tests/validate_java_cli.sh \
+  tests/validate_log_readiness.sh \
+  tests/validate_supervisor.sh \
+  tests/android17_smoke.sh \
   tests/package_module.py \
   current/module.prop \
   current/config/packages.txt \
@@ -65,7 +68,8 @@ for S in \
   build/build_in_termux.sh \
   build/probe_root.sh \
   tests/validate_repo.sh \
-  tests/validate_java_cli.sh
+  tests/validate_java_cli.sh \
+  tests/validate_log_readiness.sh
 do
   if sh -n "$S"; then
     ok "sh -n $S"
@@ -186,4 +190,6 @@ if [ "$FAIL" -ne 0 ]; then
   echo 'REPO VALIDATION FAILED' >&2
   exit 1
 fi
+sh tests/validate_log_readiness.sh
+sh tests/validate_supervisor.sh
 echo 'REPO VALIDATION PASSED'

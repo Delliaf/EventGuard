@@ -19,14 +19,13 @@ for D in /data/adb/eventguard_v03 /data/local/tmp/eventguard_v03 "$HERE/../curre
 done
 [ -n "$CFG_DIR" ] || { echo 'ERROR: packages.txt / settings.properties not found.'; exit 1; }
 
-RUN=/data/local/tmp/eventguard_probe_v040
-trap '/system/bin/rm -rf "$RUN"' 0
-/system/bin/mkdir -p "$RUN"
-/system/bin/chmod 700 "$RUN"
+umask 077
+[ -d /data/adb ] || { echo 'ERROR: /data/adb missing.'; exit 1; }
+RUN=$(/system/bin/mktemp -d /data/adb/.eventguard-probe.XXXXXXXX)
+trap '/system/bin/rm -rf -- "$RUN"' 0
 /system/bin/cp "$JAR" "$RUN/guard.jar"
 /system/bin/chmod 444 "$RUN/guard.jar"
-/system/bin/tr -d '\r' < "$CFG_DIR/settings.properties" | /system/bin/grep -v '^[[:space:]]*log_path=' > "$RUN/probe.properties"
-echo 'log_path=none' >> "$RUN/probe.properties"
+cd /
 
 echo '=== ENVIRONMENT ==='
 echo "Android: $(/system/bin/getprop ro.build.version.release) (SDK $(/system/bin/getprop ro.build.version.sdk))"
@@ -40,18 +39,11 @@ echo "setsid: $(command -v setsid 2>/dev/null || echo missing)"
 echo "busybox: $(ls /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox 2>/dev/null | head -n 1 || echo none)"
 [ -r /data/system/packages.list ] && echo 'packages.list: readable' || echo 'packages.list: NOT readable'
 
-echo '=== RAW cmd appops FORMAT ==='
-SAMPLE_PKG=$(/system/bin/tr -d '\r' < "$CFG_DIR/packages.txt" | /system/bin/sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//' | /system/bin/grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | /system/bin/head -n 1 || true)
-if [ -n "$SAMPLE_PKG" ]; then
-  echo "--- cmd appops get --uid $SAMPLE_PKG FINE_LOCATION ---"
-  /system/bin/cmd appops get --uid "$SAMPLE_PKG" FINE_LOCATION </dev/null 2>&1 || true
-fi
-
 export CLASSPATH="$RUN/guard.jar"
 echo '=== CORE SELFTEST ==='
 /system/bin/app_process64 /system/bin local.appopsprobe.EventGuard --selftest
 echo '=== ANDROID API DUMP ==='
 /system/bin/app_process64 /system/bin local.appopsprobe.EventGuard --dump-api
 echo '=== BINDER / SHELL READ-ONLY PROBE ==='
-/system/bin/app_process64 /system/bin local.appopsprobe.EventGuard probe "$CFG_DIR/packages.txt" "$RUN/probe.properties"
+/system/bin/app_process64 /system/bin local.appopsprobe.EventGuard probe "$CFG_DIR/packages.txt" "$CFG_DIR/settings.properties"
 echo 'PROBE_FINISHED_READ_ONLY'

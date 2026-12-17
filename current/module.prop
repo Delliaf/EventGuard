@@ -1,6 +1,6 @@
 id=eventguard_v03
 name=EventGuard - Location AppOps
-version=0.4.0-a17
-versionCode=400
+version=0.4.0-a17.1
+versionCode=401
 author=Community test build
 description=Event-driven location AppOps guard (Android 14-17 candidate, KernelSU/APatch/Magisk, manual-start default, direct Binder + shell fallback).

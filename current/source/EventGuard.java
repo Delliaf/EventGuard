@@ -3,6 +3,7 @@ package local.appopsprobe;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.channels.*;
+import java.nio.file.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
@@ -15,19 +16,20 @@ import java.util.regex.*;
  * The direct Binder path is preflight-compared to `cmd appops get --uid` before use.
  */
 public final class EventGuard {
-    private static final String VERSION = "0.4.0-a17";
+    private static final String VERSION = "0.4.0-a17.1";
     private static final String FINE = "android:fine_location";
     private static final String COARSE = "android:coarse_location";
     private static final String[] OP_NAME = {"COARSE_LOCATION", "FINE_LOCATION"};
     private static final String[] OP_STR = {COARSE, FINE};
     private static final Pattern PKG_RE = Pattern.compile("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+");
-    private static final Pattern SHELL_UID_RE = Pattern.compile("uid:(\\d+)");
+    private static final Pattern SHELL_UID_RE = Pattern.compile("(?:^|\\s)uid:(\\d+)(?:\\s|$)");
     private static final Pattern[] SHELL_MODE_RE = {
         Pattern.compile("(?i)^\\s*Uid\\s+mode:\\s*COARSE_LOCATION:\\s*([a-zA-Z_]+)"),
         Pattern.compile("(?i)^\\s*Uid\\s+mode:\\s*FINE_LOCATION:\\s*([a-zA-Z_]+)")
     };
     private static final Object LOG_LOCK = new Object();
     private static final int DIRECT_ERROR_THRESHOLD = 3;
+    private static final long PACKAGE_RECHECK_MS = 1500;
 
     private static int modeAllow = 0, modeIgnore = 1, modeDeny = 2, modeDefault = 3, modeForeground = 4;
     private static PrintWriter fileLog;
@@ -64,6 +66,88 @@ public final class EventGuard {
     private static final LinkedBlockingQueue<Signal> signals = new LinkedBlockingQueue<>();
     private static final Set<String> queued = new HashSet<>();
     private static volatile int initialChecked = 0, initialFailed = 0;
+
+    // A package registry event can resync unrelated packages too. Only our configured
+    // targets are enqueued, and bursts collapse into one bounded delayed pass.
+    private static final class PackageSignal {
+        final ScheduledExecutorService scheduler;
+        boolean pending;
+        PackageSignal(ScheduledExecutorService scheduler) { this.scheduler = scheduler; }
+        synchronized void schedule() {
+            if (pending) return;
+            pending = true;
+            scheduler.schedule(() -> {
+                synchronized (this) { pending = false; }
+                log("PACKAGE_RECHECK targets=" + packages.size());
+                for (String pkg : packages) enqueue(pkg, "package_registry");
+            }, PACKAGE_RECHECK_MS, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static boolean packageSignal(WatchEvent<?> event, Set<String> names) {
+        return event.kind() == StandardWatchEventKinds.OVERFLOW
+                || (event.context() != null && names.contains(event.context().toString()));
+    }
+
+    private static WatchKey watchDirectory(WatchService watcher, Path path) throws IOException {
+        return path.register(watcher, StandardWatchEventKinds.ENTRY_CREATE,
+                StandardWatchEventKinds.ENTRY_MODIFY, StandardWatchEventKinds.ENTRY_DELETE);
+    }
+
+    private static void startPackageWatch() {
+        final Map<WatchKey, Set<String>> keys = new HashMap<>();
+        WatchService candidate = null;
+        try {
+            candidate = FileSystems.getDefault().newWatchService();
+            Path[] dirs = {Paths.get("/data/system"), Paths.get("/data/system/users", String.valueOf(androidUser))};
+            List<Set<String>> names = Arrays.asList(
+                    new HashSet<>(Arrays.asList("packages.list", "packages.xml")),
+                    Collections.singleton("package-restrictions.xml"));
+            for (int i = 0; i < dirs.length; i++) {
+                try { keys.put(watchDirectory(candidate, dirs[i]), names.get(i)); }
+                catch (Exception ex) { log("WARN PACKAGE_WATCH_DIRECTORY " + dirs[i] + " " + oneLine(ex)); }
+            }
+            if (keys.isEmpty()) throw new IOException("no watchable package registry directories");
+        } catch (Exception | LinkageError ex) {
+            if (candidate != null) try { candidate.close(); } catch (IOException ignored) { }
+            log("WARN PACKAGE_WATCH_UNAVAILABLE " + oneLine(ex) + "; AppOps callbacks and fallback remain active");
+            return;
+        }
+        final WatchService watcher = candidate;
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "EventGuard-package-debounce");
+            t.setDaemon(true);
+            return t;
+        });
+        PackageSignal signal = new PackageSignal(scheduler);
+        Thread listenerThread = new Thread(() -> {
+            try (WatchService ignored = watcher) {
+                while (!keys.isEmpty()) {
+                    WatchKey key = watcher.take();
+                    Set<String> names = keys.get(key);
+                    if (names != null) {
+                        for (WatchEvent<?> event : key.pollEvents()) {
+                            if (packageSignal(event, names)) signal.schedule();
+                        }
+                    }
+                    if (!key.reset()) {
+                        keys.remove(key);
+                        log("WARN PACKAGE_WATCH_LOST " + key.watchable() + "; remaining=" + keys.size());
+                        signal.schedule();
+                    }
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            } catch (Exception | LinkageError ex) {
+                log("WARN PACKAGE_WATCH_STOPPED " + oneLine(ex));
+            } finally {
+                scheduler.shutdown();
+            }
+        }, "EventGuard-package-watch");
+        listenerThread.setDaemon(true);
+        log("PACKAGE_WATCH_ACTIVE directories=" + keys.size());
+        listenerThread.start();
+    }
 
     private static final class Signal {
         final String pkg, trigger;
@@ -172,7 +256,7 @@ public final class EventGuard {
         }
     }
 
-    private static void loadSettings(String file) throws Exception {
+    private static void loadSettings(String file, boolean openFileLog) throws Exception {
         Properties p = new Properties();
         try (InputStream in = new FileInputStream(file)) { p.load(in); }
         fallbackMinutes = Integer.parseInt(p.getProperty("fallback_minutes", "10").trim());
@@ -200,7 +284,7 @@ public final class EventGuard {
             throw new IllegalArgumentException("log_max_kb must be 16..1024");
         }
         logMaxBytes = kb * 1024;
-        configureLog(p.getProperty("log_path", "none").trim());
+        if (openFileLog) configureLog(p.getProperty("log_path", "none").trim());
     }
 
     private static void loadPackages(String file) throws Exception {
@@ -264,13 +348,22 @@ public final class EventGuard {
         return new ShellResult(proc.exitValue(), reader.value());
     }
 
+    private static String[] appOpsCommand(String action, int user, String pkg, String op, String mode) {
+        String[] cmd = {"/system/bin/cmd", "appops", action, "--user", String.valueOf(user), "--uid", pkg, op};
+        if (mode == null) return cmd;
+        cmd = Arrays.copyOf(cmd, cmd.length + 1);
+        cmd[cmd.length - 1] = mode;
+        return cmd;
+    }
+
     private static int[] shellGet(String pkg) throws Exception {
         int[] modes = new int[2];
         for (int i = 0; i < 2; i++) {
-            ShellResult r = (androidUser == 0)
-                ? shell("/system/bin/cmd", "appops", "get", "--uid", pkg, OP_NAME[i])
-                : shell("/system/bin/cmd", "appops", "get", "--user", String.valueOf(androidUser), "--uid", pkg, OP_NAME[i]);
+            ShellResult r = shell(appOpsCommand("get", androidUser, pkg, OP_NAME[i], null));
             if (r.rc != 0) throw new IOException("cmd get " + pkg + " " + OP_NAME[i] + " rc=" + r.rc + " " + r.out);
+            if (r.out.isEmpty() || Pattern.compile("(?im)^\\s*(?:error:|exception|unknown |invalid |usage:)").matcher(r.out).find()) {
+                throw new IOException("unexpected cmd appops get " + pkg + " " + OP_NAME[i] + ": " + r.out);
+            }
             modes[i] = parseShellMode(r.out, OP_NAME[i]);
         }
         return modes;
@@ -297,31 +390,22 @@ public final class EventGuard {
     private static int resolveUid(String pkg) throws Exception {
         int minUid = androidUser * 100000 + 10000;
         int maxUid = (androidUser + 1) * 100000;
-        if (androidUser == 0) {
-            File data = new File("/data/system/packages.list");
-            if (data.canRead()) {
-                try (BufferedReader br = new BufferedReader(new FileReader(data))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        if (!line.startsWith(pkg + " ")) continue;
-                        String[] cols = line.split("\\s+");
-                        if (cols.length >= 2) {
-                            int uid = Integer.parseInt(cols[1]);
-                            if (uid >= minUid && uid < maxUid) return uid;
-                        }
-                    }
-                } catch (IOException ignored) { }
-            }
-        }
+        // packages.list is global; it can retain apps installed only for another user.
         ShellResult r = shell("/system/bin/cmd", "package", "list", "packages", "-U", "--user", String.valueOf(androidUser), pkg);
         if (r.rc != 0) throw new IOException("uid lookup error: " + r.out);
-        for (String line : r.out.split("\\r?\\n")) {
-            if (!line.startsWith("package:" + pkg + " ")) continue;
+        return parsePackageUid(r.out, pkg, androidUser, minUid, maxUid);
+    }
+
+    private static int parsePackageUid(String output, String pkg, int user, int minUid, int maxUid) throws IOException {
+        for (String line : output.split("\\r?\\n")) {
+            if (line.trim().isEmpty()) continue;
+            if (!line.startsWith("package:")) throw new IOException("unexpected package list: " + line);
+            if (!line.equals("package:" + pkg) && !line.startsWith("package:" + pkg + " ")) continue;
             Matcher m = SHELL_UID_RE.matcher(line);
-            if (m.find()) {
-                int uid = Integer.parseInt(m.group(1));
-                if (uid >= minUid && uid < maxUid) return uid;
-            }
+            if (!m.find()) throw new IOException("missing uid for " + pkg);
+            int uid = Integer.parseInt(m.group(1));
+            if (uid < minUid || uid >= maxUid) throw new IOException("unexpected uid for " + pkg + " in user " + user + ": " + uid);
+            return uid;
         }
         return -1;
     }
@@ -559,9 +643,7 @@ public final class EventGuard {
     }
 
     private static void shellSet(String pkg, int index) throws Exception {
-        ShellResult r = (androidUser == 0)
-            ? shell("/system/bin/cmd", "appops", "set", "--uid", pkg, OP_NAME[index], "ignore")
-            : shell("/system/bin/cmd", "appops", "set", "--user", String.valueOf(androidUser), "--uid", pkg, OP_NAME[index], "ignore");
+        ShellResult r = shell(appOpsCommand("set", androidUser, pkg, OP_NAME[index], "ignore"));
         if (r.rc != 0) throw new IOException("cmd set " + pkg + " " + OP_NAME[index] + " rc=" + r.rc + " " + r.out);
     }
 
@@ -603,9 +685,11 @@ public final class EventGuard {
 
     private static boolean preflight() throws Exception {
         if ("shell".equals(backend) || getUidOpsMethod == null || setUidModeMethod == null) return false;
+        boolean compared = false;
         for (String pkg : packages) {
             int uid = resolveUid(pkg);
             if (uid < 0) continue;
+            compared = true;
             int[] fromDirect = directGet(uid);
             int[] fromShell = shellGet(pkg);
             log("PREFLIGHT " + pkg + " uid=" + uid + " direct=" + Arrays.toString(fromDirect) + " shell=" + Arrays.toString(fromShell));
@@ -614,7 +698,7 @@ public final class EventGuard {
                 return false;
             }
         }
-        return true;
+        return compared;
     }
 
     private static void enqueue(String pkg, String trigger) {
@@ -627,6 +711,7 @@ public final class EventGuard {
         try {
             int uid = resolveUid(pkg);
             if (uid < 0) {
+                uidCache.remove(pkg);
                 log("SKIP_NOT_INSTALLED " + pkg + " trigger=" + trigger);
                 return true;
             }
@@ -658,7 +743,16 @@ public final class EventGuard {
             for (int attempt = 1; attempt <= maxRetries; attempt++) {
                 for (int i = 0; i < 2; i++) {
                     if (modes[i] != modeIgnore) {
-                        try { setIgnore(pkg, uid, i); }
+                        try {
+                            // Refresh ownership before writing a numerical UID:
+                            // a removal/reinstall can happen during verification.
+                            if (directEnabled && resolveUid(pkg) != uid) {
+                                log("WARN UID_CHANGED_DURING_CHECK " + pkg);
+                                enqueue(pkg, "uid_changed");
+                                return false;
+                            }
+                            setIgnore(pkg, uid, i);
+                        }
                         catch (Exception e) { log("ERROR SET " + pkg + " " + OP_NAME[i] + " attempt=" + attempt + " " + oneLine(e)); }
                     }
                 }
@@ -671,8 +765,8 @@ public final class EventGuard {
                 }
                 if (modes[0] == modeIgnore && modes[1] == modeIgnore) {
                     double elapsed = (System.nanoTime() - atNs) / 1000000.0;
-                    log(String.format(Locale.US, "RESTORED %s both=ignore attempt=%d event_to_verification_ms=%.1f backend=%s",
-                            pkg, attempt, elapsed, directEnabled ? "direct" : "shell"));
+                    log(String.format(Locale.US, "RESTORED %s both=ignore attempt=%d event_to_verification_ms=%.1f backend=%s trigger=%s",
+                            pkg, attempt, elapsed, directEnabled ? "direct" : "shell", trigger));
                     return true;
                 }
                 if (directEnabled) {
@@ -718,7 +812,7 @@ public final class EventGuard {
                 Signal s = signals.poll(remaining, TimeUnit.NANOSECONDS);
                 if (s != null) {
                     synchronized (queued) { queued.remove(s.pkg); }
-                    refresh(s.pkg, s.trigger, s.atNs);
+                    if (!refresh(s.pkg, s.trigger, s.atNs)) log("WARNING TARGET_CHECK_FAILED " + s.pkg);
                 }
                 if (System.nanoTime() >= due) {
                     log("FALLBACK_SWEEP packages=" + packages.size());
@@ -741,8 +835,9 @@ public final class EventGuard {
     }
 
     private static void lockInstance() throws Exception {
-        String lockDir = System.getProperty("eventguard.lock_dir", "/data/local/tmp/eventguard_v03");
-        File dir = new File(lockDir);
+        String lockDir = System.getProperty("eventguard.lock_dir", "/data/adb/eventguard_v03");
+        String runtimeDir = System.getenv("EVENTGUARD_LOCK_DIR");
+        File dir = new File(runtimeDir == null ? lockDir : runtimeDir);
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
         singletonChannel = new RandomAccessFile(new File(dir, "instance.lock"), "rw").getChannel();
         singletonLock = singletonChannel.tryLock();
@@ -764,13 +859,59 @@ public final class EventGuard {
         }, "EventGuard-shutdown"));
     }
 
+    private static void testPackageEvents() throws Exception {
+        Path dir = Files.createTempDirectory("eventguard-watcher");
+        Path noise = dir.resolve("unrelated.xml");
+        Path next = dir.resolve("temporary.xml");
+        Path registry = dir.resolve("package-restrictions.xml");
+        try (WatchService watcher = FileSystems.getDefault().newWatchService()) {
+            watchDirectory(watcher, dir);
+            Files.write(noise, new byte[]{1});
+            Files.write(next, new byte[]{1});
+            Files.move(next, registry, StandardCopyOption.ATOMIC_MOVE);
+            boolean matched = false;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!matched && System.nanoTime() < deadline) {
+                WatchKey key = watcher.poll(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                if (key == null) break;
+                for (WatchEvent<?> event : key.pollEvents()) {
+                    boolean relevant = packageSignal(event, Collections.singleton(registry.getFileName().toString()));
+                    if (event.kind() == StandardWatchEventKinds.OVERFLOW) throw new Error("test watch overflow");
+                    if (relevant && !registry.getFileName().equals(event.context())) throw new Error("unrelated file accepted");
+                    matched |= relevant;
+                }
+                key.reset();
+            }
+            if (!matched) throw new Error("atomic package registry replacement did not signal");
+        } finally {
+            Files.deleteIfExists(noise);
+            Files.deleteIfExists(next);
+            Files.deleteIfExists(registry);
+            Files.deleteIfExists(dir);
+        }
+    }
+
     private static void selfTest() throws Exception {
+        if (!Arrays.equals(appOpsCommand("get", 0, "a.b", "FINE_LOCATION", null),
+                new String[]{"/system/bin/cmd", "appops", "get", "--user", "0", "--uid", "a.b", "FINE_LOCATION"})) throw new Error("explicit owner");
+        if (!Arrays.equals(appOpsCommand("set", 10, "a.b", "COARSE_LOCATION", "ignore"),
+                new String[]{"/system/bin/cmd", "appops", "set", "--user", "10", "--uid", "a.b", "COARSE_LOCATION", "ignore"})) throw new Error("explicit secondary user");
         if (parseShellMode("Uid mode: FINE_LOCATION: ignore\nFINE_LOCATION: default", "FINE_LOCATION") != 1) throw new Error("ignore parser");
         if (parseShellMode("FINE_LOCATION: default", "FINE_LOCATION") != 3) throw new Error("default parser");
         if (parseShellMode("Uid mode: COARSE_LOCATION: foreground", "COARSE_LOCATION") != 4) throw new Error("foreground parser");
         if (parseShellMode("Uid mode: FINE_LOCATION: ignore; rejectTime=+2m10s ago", "FINE_LOCATION") != 1) throw new Error("suffix parser");
         if (parseShellMode("  Uid mode:  COARSE_LOCATION:  allow  (deviceId=default:0)", "COARSE_LOCATION") != 0) throw new Error("spaced/deviceId parser");
         if (parseShellMode("FINE_LOCATION: ignore", "FINE_LOCATION") != 3) throw new Error("pkg mode must not match uid mode");
+        if (parsePackageUid("package:a.b.extra uid:1010001", "a.b", 10, 1010000, 1100000) != -1) throw new Error("exact package lookup");
+        if (parsePackageUid("package:a.b uid:1010001", "a.b", 10, 1010000, 1100000) != 1010001) throw new Error("per-user UID lookup");
+        try {
+            parsePackageUid("package:a.b uid:10001", "a.b", 10, 1010000, 1100000);
+            throw new Error("accepted UID for different user");
+        } catch (IOException expected) { }
+        try {
+            parsePackageUid("Error: service unavailable", "a.b", 0, 10000, 100000);
+            throw new Error("accepted package manager error as not installed");
+        } catch (IOException expected) { }
         enqueue("a.b", "one"); enqueue("a.b", "two"); enqueue("b.c", "one");
         if (signals.size() != 2) throw new Error("event coalescing");
         Signal s = signals.remove();
@@ -786,22 +927,32 @@ public final class EventGuard {
     }
 
     private static void usage() {
-        System.out.println("EventGuard " + VERSION + ": EventGuard <probe|observe|restore> <packages.txt> <settings.properties>\nOr: EventGuard --selftest | --dump-api");
+        System.out.println("EventGuard " + VERSION + ": EventGuard <probe|observe|restore|validate> <packages.txt> <settings.properties>\nOr: EventGuard --selftest | --test-package-watch | --dump-api");
     }
 
     public static void main(String[] args) {
         try {
             if (args.length == 1 && "--selftest".equals(args[0])) { selfTest(); return; }
+            if (args.length == 1 && "--test-package-watch".equals(args[0])) {
+                testPackageEvents();
+                System.out.println("PACKAGE_WATCH_TEST_OK");
+                return;
+            }
             if (args.length == 1 && "--dump-api".equals(args[0])) { dumpApi(); return; }
-            if (args.length != 3 || !Arrays.asList("probe", "observe", "restore").contains(args[0])) {
+            if (args.length != 3 || !Arrays.asList("probe", "observe", "restore", "validate").contains(args[0])) {
                 usage();
                 System.exit(2);
                 return;
             }
             String mode = args[0];
             restore = "restore".equals(mode);
-            loadSettings(args[2]);
+            boolean validateOnly = "validate".equals(mode);
+            loadSettings(args[2], "observe".equals(mode) && System.getenv("EVENTGUARD_LOCK_DIR") == null);
             loadPackages(args[1]);
+            if (validateOnly) {
+                System.out.println("CONFIG_OK packages=" + packages.size() + " user=" + androidUser);
+                return;
+            }
             log("START version=" + VERSION + " mode=" + mode + " user=" + androidUser
                     + " packages=" + packages.size() + " backend_config=" + backend
                     + " fallback=" + fallbackMinutes + "min runtime_permissions_untouched=true SELinux_untouched=true");
@@ -815,16 +966,23 @@ public final class EventGuard {
             }
             log("BACKEND_SELECTED " + (directEnabled ? "direct" : "shell"));
             if ("probe".equals(mode)) {
+                int tested = 0, failed = 0;
                 for (String pkg : packages) {
                     int uid = resolveUid(pkg);
                     if (uid < 0) { log("PROBE SKIP_NOT_INSTALLED " + pkg); continue; }
                     int[] direct = null;
                     try { direct = directGet(uid); }
                     catch (Throwable ex) { log("PROBE DIRECT_ERROR " + pkg + " " + oneLine(ex)); }
-                    try { log("PROBE " + pkg + " uid=" + uid + " direct=" + Arrays.toString(direct) + " shell=" + Arrays.toString(shellGet(pkg))); }
-                    catch (Throwable ex) { log("PROBE SHELL_ERROR " + pkg + " " + oneLine(ex)); }
+                    try {
+                        log("PROBE " + pkg + " uid=" + uid + " direct=" + Arrays.toString(direct) + " shell=" + Arrays.toString(shellGet(pkg)));
+                        tested++;
+                    } catch (Throwable ex) {
+                        failed++;
+                        log("PROBE SHELL_ERROR " + pkg + " " + oneLine(ex));
+                    }
                 }
-                log("PROBE_COMPLETE (read-only)");
+                log("PROBE_COMPLETE read_only=true checked=" + tested + " failed=" + failed);
+                if (failed > 0 || tested == 0) System.exit(3);
                 return;
             }
             lockInstance();
@@ -852,21 +1010,33 @@ public final class EventGuard {
             int registered = 0;
             for (String pkg : packages) {
                 for (int i = 0; i < 2; i++) {
-                    registerWatch(OP_STR[i], codes[i], pkg);
-                    registered++;
+                    try {
+                        registerWatch(OP_STR[i], codes[i], pkg);
+                        registered++;
+                    } catch (Exception ex) {
+                        log("WARN WATCH_REGISTRATION " + pkg + " " + OP_NAME[i] + " " + oneLine(ex));
+                    }
                 }
             }
+            if (registered != 2 * packages.size()) log("WARN APPOPS_WATCH_PARTIAL registered=" + registered
+                    + " requested=" + (2 * packages.size()));
             log("REGISTERED " + registered + " op/package subscriptions");
+            startPackageWatch();
             CountDownLatch initialDone = new CountDownLatch(1);
             Thread checker = new Thread(() -> worker(initialDone), "EventGuard-v04-worker");
             checker.setDaemon(true);
             checker.start();
             if (!initialDone.await(90, TimeUnit.SECONDS)) {
-                log("WARNING INITIAL_PASS_TIMEOUT packages=" + packages.size());
+                log("FATAL INITIAL_PASS_TIMEOUT packages=" + packages.size());
+                System.exit(11);
+                return;
             }
-            log("READY mode=" + mode + " backend=" + (directEnabled ? "direct" : "shell")
-                    + " fallback=" + fallbackMinutes + "min initial_checked=" + initialChecked
-                    + " initial_failed=" + initialFailed);
+            if (initialFailed == 0) {
+                log("READY mode=" + mode + " backend=" + (directEnabled ? "direct" : "shell")
+                        + " fallback=" + fallbackMinutes + "min initial_checked=" + initialChecked);
+            } else {
+                log("WARNING INITIAL_PASS_FAILED checked=" + initialChecked + " failed=" + initialFailed);
+            }
             looper.getMethod("loop").invoke(null);
         } catch (Throwable ex) {
             log("FATAL " + oneLine(ex));
