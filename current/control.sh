@@ -273,14 +273,24 @@ apply_rules() {
     PATH_RESULT=$(/system/bin/pm path --user "$AUSER" "$PKG" </dev/null 2>&1)
     RC=$?
     if [ "$RC" -ne 0 ]; then
-      echo "ERROR: cannot check installation of $PKG: $PATH_RESULT"
-      ERRORS=$((ERRORS + 1))
-      continue
+      PKG_LIST=$(/system/bin/cmd package list packages --user "$AUSER" "$PKG" </dev/null 2>&1)
+      LIST_RC=$?
+      if [ "$LIST_RC" -ne 0 ]; then
+        echo "ERROR: cannot check installation of $PKG: ${PATH_RESULT:-$PKG_LIST}"
+        ERRORS=$((ERRORS + 1))
+        continue
+      fi
+      if ! printf '%s\n' "$PKG_LIST" | /system/bin/grep -Fxq "package:$PKG"; then
+        echo "SKIP: $PKG is not installed for Android user $AUSER"
+        SKIPPED=$((SKIPPED + 1))
+        continue
+      fi
+    else
+      case "$PATH_RESULT" in
+        *'package:'*) :;;
+        *) echo "SKIP: $PKG is not installed for Android user $AUSER"; SKIPPED=$((SKIPPED + 1)); continue;;
+      esac
     fi
-    case "$PATH_RESULT" in
-      *'package:'*) :;;
-      *) echo "SKIP: $PKG is not installed for Android user $AUSER"; SKIPPED=$((SKIPPED + 1)); continue;;
-    esac
     PKG_OK=1
     for OP in FINE_LOCATION COARSE_LOCATION; do
       if [ "$AUSER" -eq 0 ]; then
