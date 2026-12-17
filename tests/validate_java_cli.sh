@@ -40,7 +40,7 @@ run_case() {
 run_case 0 'SELFTEST_OK' 'selftest' --selftest
 
 # 2. --dump-api handles missing Android classes gracefully on standard JVM
-run_case 0 'API_INFO' 'dump-api graceful on JVM' --dump-api
+run_case 0 'WARN BUILD_VERSION' 'dump-api graceful on JVM' --dump-api
 
 # 3. CLI usage checks
 run_case 2 'EventGuard ' 'no-args usage exit 2'
