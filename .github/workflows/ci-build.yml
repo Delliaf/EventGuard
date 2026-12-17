@@ -190,10 +190,11 @@ jobs:
           export PATH="$(dirname "$SDKTOOLS"):$PATH"
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses > "$RUNNER_TEMP/android-licenses.log" || test "${PIPESTATUS[1]}" -eq 0
           sdkmanager --sdk_root="$ANDROID_HOME" --install emulator platform-tools "build-tools;35.0.0" "platforms;android-35" "system-images;android-37.0;google_apis;x86_64"
+          unset ANDROID_SDK_HOME
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
           export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
-          export ANDROID_SDK_HOME="$RUNNER_TEMP"
           mkdir -p "$ANDROID_AVD_HOME"
           avdmanager create avd --force --name eventguard-api37 --path "$ANDROID_AVD_HOME/eventguard-api37.avd" --package "system-images;android-37.0;google_apis;x86_64" <<< no
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
